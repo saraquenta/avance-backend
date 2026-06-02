@@ -1,4 +1,3 @@
-# backend/competencias/views.py — COMPLETO (incluye video_url_texto + fotos)
 import math
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -10,13 +9,12 @@ from .models import Competencia, ParticipanteCompetencia, ResultadoCompetencia
 from .serializers import CompetenciaSerializer
 
 
+# ── ML ───────────────────────────────────────────────────────────────────────
 def _cosine_similarity(vec_a, vec_b):
-    dot   = sum(a * b for a, b in zip(vec_a, vec_b))
-    mag_a = math.sqrt(sum(x**2 for x in vec_a))
-    mag_b = math.sqrt(sum(x**2 for x in vec_b))
-    if mag_a * mag_b == 0:
-        return 0.0
-    return dot / (mag_a * mag_b)
+    dot = sum(a * b for a, b in zip(vec_a, vec_b))
+    ma  = math.sqrt(sum(x**2 for x in vec_a))
+    mb  = math.sqrt(sum(x**2 for x in vec_b))
+    return 0.0 if ma * mb == 0 else dot / (ma * mb)
 
 
 def _vector_personal(personal):
@@ -31,11 +29,7 @@ def _vector_personal(personal):
     vector = []
     for cat in categorias:
         dets = DetalleEvaluacion.objects.filter(evaluacion__in=evals, criterio__categoria=cat)
-        if dets.exists():
-            avg = dets.aggregate(p=Avg('puntaje'))['p'] or 0
-            vector.append(round(avg, 2))
-        else:
-            vector.append(0.0)
+        vector.append(round(dets.aggregate(p=Avg('puntaje'))['p'] or 0, 2) if dets.exists() else 0.0)
     return vector
 
 
@@ -46,15 +40,14 @@ def _sugerir_candidatos(competencia):
         vec = _vector_personal(p)
         if not vec:
             continue
-        sim      = round(_cosine_similarity(vec, [100.0] * len(vec)) * 100, 2)
-        promedio = round(sum(vec) / len(vec), 2) if vec else 0
+        sim = round(_cosine_similarity(vec, [100.0] * len(vec)) * 100, 2)
         candidatos.append({
             'personal_id':  p.id,
             'nombre':       f'{p.apellido} {p.nombre}',
             'rango':        p.rango,
             'especialidad': p.especialidad,
             'similitud_ml': sim,
-            'promedio':     promedio,
+            'promedio':     round(sum(vec) / len(vec), 2),
             'vector':       vec,
         })
     candidatos.sort(key=lambda x: x['similitud_ml'], reverse=True)
@@ -82,25 +75,33 @@ def _get_personal_from_user(user):
 
 
 def _get_video_url(resultado, request):
-    """Obtiene URL del video: primero intenta FileField, luego campo texto."""
-    # 1. FileField (upload)
-    if resultado.video_actuacion:
-        try:
+    """Obtiene URL del video de forma segura."""
+    # 1. FileField (archivo subido)
+    try:
+        if resultado.video_actuacion:
             return request.build_absolute_uri(resultado.video_actuacion.url)
-        except Exception:
-            pass
-    # 2. Campo texto (URL externa: YouTube, Drive, etc.)
-    if hasattr(resultado, 'video_url_texto') and resultado.video_url_texto:
-        return resultado.video_url_texto
+    except Exception:
+        pass
+    # 2. Campo texto URL (YouTube, Drive)
+    try:
+        v = getattr(resultado, 'video_url_texto', '') or ''
+        if v:
+            return v
+    except Exception:
+        pass
     return ''
 
 
 def _resultado_data(r, request):
-    """Serializa un ResultadoCompetencia completo con video y fotos."""
+    """Serializa ResultadoCompetencia con video y fotos de forma segura."""
     video_url = _get_video_url(r, request)
     fotos = []
-    if hasattr(r, 'fotos_evidencia') and r.fotos_evidencia:
-        fotos = r.fotos_evidencia
+    try:
+        raw = getattr(r, 'fotos_evidencia', None)
+        if raw:
+            fotos = raw if isinstance(raw, list) else []
+    except Exception:
+        pass
     return {
         'id':                   r.id,
         'posicion':             r.posicion,
@@ -114,7 +115,7 @@ def _resultado_data(r, request):
     }
 
 
-# ── CRUD ────────────────────────────────────────────────────────────────────
+# ── CRUD ─────────────────────────────────────────────────────────────────────
 class CompetenciaListCreateView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -161,7 +162,7 @@ class CandidatosMLView(APIView):
             comp = Competencia.objects.get(pk=pk)
         except Competencia.DoesNotExist:
             return Response({'error': 'No encontrado'}, status=404)
-        candidatos = _sugerir_candidatos(comp)
+        candidatos  = _sugerir_candidatos(comp)
         confirmados = set(
             ParticipanteCompetencia.objects.filter(competencia=comp, confirmado=True)
             .values_list('personal_id', flat=True)
@@ -199,6 +200,10 @@ class ConfirmarEquipoView(APIView):
 
 
 class NotificacionesCursanteView(APIView):
+    """
+    GET: Lista notificaciones del cursante logueado.
+    POST: Marca una notificación como leída.
+    """
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
@@ -211,16 +216,22 @@ class NotificacionesCursanteView(APIView):
         participaciones = ParticipanteCompetencia.objects.filter(
             personal=personal, clasificado=True
         ).select_related('competencia')
+
         notifs = []
         for p in participaciones:
             tiene_res = False
             cert      = False
             try:
-                r         = p.resultado
+                # Sólo accedemos a los campos que existían antes de la migración
+                res       = ResultadoCompetencia.objects.get(participante=p)
                 tiene_res = True
-                cert      = r.certificado_otorgado
+                cert      = res.certificado_otorgado
             except ResultadoCompetencia.DoesNotExist:
                 pass
+            except Exception:
+                # Si la tabla falla por algún campo, al menos mostramos la notificación
+                pass
+
             notifs.append({
                 'id':              p.id,
                 'competencia_id':  p.competencia.id,
@@ -276,20 +287,22 @@ class RegistrarResultadoView(APIView):
                 marcadores = []
         resultado.marcadores = marcadores
 
-        # Video: archivo subido
+        # Video archivo subido
         if 'video_actuacion' in request.FILES:
             resultado.video_actuacion = request.FILES['video_actuacion']
 
-        # Video: URL texto (YouTube, Drive, etc.)
-        if hasattr(resultado, 'video_url_texto'):
+        # Video URL texto (YouTube, Drive)
+        try:
             video_url_texto = request.data.get('video_url_texto', '')
-            if video_url_texto:
+            if video_url_texto and hasattr(resultado, 'video_url_texto'):
                 resultado.video_url_texto = video_url_texto
+        except Exception:
+            pass
 
-        # Fotos de evidencia (lista de URLs)
-        if hasattr(resultado, 'fotos_evidencia'):
+        # Fotos evidencia (JSON)
+        try:
             fotos_raw = request.data.get('fotos_evidencia', '')
-            if fotos_raw:
+            if fotos_raw and hasattr(resultado, 'fotos_evidencia'):
                 if isinstance(fotos_raw, str):
                     try:
                         fotos = json.loads(fotos_raw)
@@ -301,6 +314,8 @@ class RegistrarResultadoView(APIView):
                     fotos = []
                 if fotos:
                     resultado.fotos_evidencia = fotos
+        except Exception:
+            pass
 
         resultado.save()
 
@@ -395,7 +410,7 @@ class EvaluacionesCursanteView(APIView):
         personal = _get_personal_from_user(request.user)
         if not personal:
             return Response({'semestres': [], 'personal': request.user.get_full_name()})
-        evals = Evaluacion.objects.filter(personal=personal).order_by('fecha')
+        evals     = Evaluacion.objects.filter(personal=personal).order_by('fecha')
         semestres = {}
         for ev in evals:
             periodo = ev.periodo or 'Sin período'
@@ -416,7 +431,11 @@ class EvaluacionesCursanteView(APIView):
         return Response({
             'personal':  f'{personal.apellido} {personal.nombre}',
             'semestres': [
-                {'periodo': k, 'evaluaciones': v, 'promedio': round(sum(e['puntaje_total'] for e in v)/len(v),1)}
+                {
+                    'periodo':      k,
+                    'evaluaciones': v,
+                    'promedio':     round(sum(e['puntaje_total'] for e in v) / len(v), 1),
+                }
                 for k, v in semestres.items()
             ],
         })
@@ -454,10 +473,14 @@ class AprobarResultadosComandanteView(APIView):
                     notificados += 1
             except ResultadoCompetencia.DoesNotExist:
                 pass
-        return Response({'mensaje': f'Aprobado. {notificados} cursantes notificados.', 'estado': comp.estado})
+        return Response({
+            'mensaje': f'Aprobado. {notificados} cursantes serán notificados.',
+            'estado':  comp.estado,
+        })
 
 
 class CompetenciasAdminView(APIView):
+    """Lista todas las competencias con resumen de resultados (para Biblioteca del Admin)."""
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
@@ -467,9 +490,12 @@ class CompetenciasAdminView(APIView):
             con_res = 0
             for p in parts:
                 try:
-                    if p.resultado:
-                        con_res += 1
+                    # Acceso seguro — no falla si faltan columnas
+                    ResultadoCompetencia.objects.get(participante=p)
+                    con_res += 1
                 except ResultadoCompetencia.DoesNotExist:
+                    pass
+                except Exception:
                     pass
             data.append({
                 'id':                  comp.id,
@@ -486,6 +512,7 @@ class CompetenciasAdminView(APIView):
 
 
 class CompetidoresGraficoView(APIView):
+    """Datos para gráficos de competidores (Gráficos S4)."""
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
@@ -498,8 +525,10 @@ class CompetidoresGraficoView(APIView):
         for comp in competencias:
             for p in comp.participantes.filter(confirmado=True):
                 try:
-                    r = p.resultado
+                    r = ResultadoCompetencia.objects.get(participante=p)
                 except ResultadoCompetencia.DoesNotExist:
+                    continue
+                except Exception:
                     continue
                 if not r.posicion and not r.puntaje_jueces:
                     continue
@@ -507,7 +536,7 @@ class CompetidoresGraficoView(APIView):
                 evals_int = Evaluacion.objects.filter(
                     personal=personal, fecha__lt=comp.fecha
                 ).order_by('-fecha')[:5]
-                prom_int = round(
+                prom_int  = round(
                     sum(ev.puntaje_total for ev in evals_int) / len(evals_int), 1
                 ) if evals_int else 0
                 data.append({
@@ -517,7 +546,7 @@ class CompetidoresGraficoView(APIView):
                     'competencia_id':     comp.id,
                     'competencia_nombre': comp.nombre,
                     'tipo':               comp.tipo,
-                    'fecha':             str(comp.fecha),
+                    'fecha':              str(comp.fecha),
                     'posicion':           r.posicion,
                     'puntaje_jueces':     r.puntaje_jueces,
                     'puntaje_interno':    prom_int,
@@ -526,5 +555,5 @@ class CompetidoresGraficoView(APIView):
                     'mejoro':             (r.puntaje_jueces or 0) > prom_int,
                     'estado_comp':        comp.estado,
                 })
-        data.sort(key=lambda x: (x.get('posicion') or 999))
+        data.sort(key=lambda x: x.get('posicion') or 999)
         return Response(data)

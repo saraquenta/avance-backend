@@ -53,6 +53,10 @@ class CrearEvaluacionView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
+    # DEBUG TEMPORAL - borrar después
+        import json
+        print(f"\n===DEBUG=== puntajes raw: {request.data.get('puntajes')} | tipo: {type(request.data.get('puntajes'))}")
+        print(f"===DEBUG=== todas las keys: {list(request.data.keys())}\n")
         serializer = CrearEvaluacionSerializer(
             data=request.data, context={'request': request}
         )
